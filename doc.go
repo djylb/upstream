@@ -61,7 +61,9 @@
 // are neither draining nor offline; panic
 // mode also covers too few eligible members (Config.PanicThreshold) and
 // eligible members that all refuse a pick. OutlierConfig.MaxEjectionPercent
-// keeps passive health checking from ejecting too much of a pool.
+// keeps passive health checking from ejecting too much of a pool, and a
+// [Cohort] keeps a Degraded outcome from ejecting the last eligible member
+// of the pools that stand in for one another.
 //
 // State changes are edge-triggered: a backend that keeps failing is
 // reported down once.

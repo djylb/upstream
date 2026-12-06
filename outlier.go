@@ -76,7 +76,8 @@ type OutlierConfig struct {
 	// so that a fault shared by every backend, such as a database they all
 	// depend on, cannot eject the whole pool. One member may always be
 	// ejected. A failure that would eject a member beyond the cap leaves it
-	// in rotation and is counted in OutlierStatus.Refused. Zero means no
+	// in rotation and is counted in OutlierStatus.Refused, as is a Degraded
+	// outcome that would eject the last eligible member of a Cohort. Zero means no
 	// cap. It applies to the detectors of a Pool, not to an
 	// OutlierDetector on its own.
 	MaxEjectionPercent int
@@ -103,8 +104,9 @@ type outlierParams struct {
 	consec     uint32
 	trials     int32
 	trialsOK   int32
-	maxEjected int32  // percent; 0 means no cap
-	seq        uint64 // orders the parameters published to one detector
+	maxEjected int32   // percent; 0 means no cap
+	cohort     *Cohort // the pool's cohort; nil for a detector on its own
+	seq        uint64  // orders the parameters published to one detector
 }
 
 // newOutlierParams normalizes c. epoch is the origin of the failure-rate
@@ -448,7 +450,7 @@ func (d *OutlierDetector) Record(t Ticket, o Outcome) {
 		// run going.
 		if o == Failure && p.consec > 0 {
 			if n := p.streak.Add(1); n >= p.consec {
-				d.eject(p, 0, ErrConsecutiveFailures, func(current *outlierParams) bool {
+				d.eject(p, 0, ErrConsecutiveFailures, false, func(current *outlierParams) bool {
 					return current.consec > 0 && n >= current.consec
 				})
 				return
@@ -458,7 +460,7 @@ func (d *OutlierDetector) Record(t Ticket, o Outcome) {
 			passed, failed := p.counts.add(p.clock.Now().Sub(p.epoch), p.window, 1)
 			total := passed + failed
 			if total >= p.minReq && failed*100 >= p.percent*total {
-				d.eject(p, 0, ErrFailureRate, func(current *outlierParams) bool {
+				d.eject(p, 0, ErrFailureRate, o == Degraded, func(current *outlierParams) bool {
 					return current.counts == p.counts && total >= current.minReq && failed*100 >= current.percent*total
 				})
 			}
@@ -487,18 +489,31 @@ func (d *OutlierDetector) recordTrial(gen uint32, o Outcome) {
 			}
 		}
 	case Failure, Degraded:
-		d.eject(d.params.Load(), gen, ErrTrialFailed, nil)
+		d.eject(d.params.Load(), gen, ErrTrialFailed, o == Degraded, nil)
 	case Neutral:
 	}
 }
 
 // eject revalidates the observation against the live rule before committing.
 // A nil rule identifies a failed trial from the given half-open period.
-func (d *OutlierDetector) eject(p *outlierParams, gen uint32, cause error, rule func(*outlierParams) bool) {
+// degraded marks an ejection caused by a Degraded outcome, which needs
+// another eligible member in the cohort. The cohort's mutex, taken before
+// d.mu, serializes the ejections of its members up to the state change.
+func (d *OutlierDetector) eject(p *outlierParams, gen uint32, cause error, degraded bool, rule func(*outlierParams) bool) {
 	if !p.enabled() {
 		return
 	}
 	now := p.clock.Now()
+	cohort := d.params.Load().cohort
+	if cohort != nil {
+		cohort.mu.Lock()
+	}
+	unlock := func() {
+		d.mu.Unlock()
+		if cohort != nil {
+			cohort.mu.Unlock()
+		}
+	}
 	d.mu.Lock()
 	current := d.params.Load()
 	valid := d.State() == OutlierHalfOpen && d.gen.Load() == gen
@@ -506,13 +521,18 @@ func (d *OutlierDetector) eject(p *outlierParams, gen uint32, cause error, rule 
 		valid = d.State() == OutlierOK && p.streak == current.streak && rule(current)
 	}
 	if d.closed || !current.enabled() || !valid {
-		d.mu.Unlock()
+		unlock()
 		return
 	}
 	p = current
+	if degraded && cohort != nil && !cohort.eligibleBesidesLocked(d) {
+		unlock()
+		d.refused.Add(1)
+		return
+	}
 	if !d.held && d.guard != nil {
 		if !d.guard.acquire(p.maxEjected) {
-			d.mu.Unlock()
+			unlock()
 			d.refused.Add(1)
 			return
 		}
@@ -528,7 +548,7 @@ func (d *OutlierDetector) eject(p *outlierParams, gen uint32, cause error, rule 
 	d.state.Store(uint32(OutlierEjected))
 	old := d.timer
 	d.timer = nil
-	d.mu.Unlock()
+	unlock()
 	if old != nil {
 		old.Stop()
 	}

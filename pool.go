@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -189,6 +190,11 @@ type Config struct {
 	// trial slots or already tried by the request always pass the pick on.
 	Overflow bool
 
+	// Cohort joins the pool to pools whose members stand in for its own:
+	// a Degraded outcome never ejects the last eligible member of the
+	// cohort. Nil gives the pool a cohort of its own.
+	Cohort *Cohort
+
 	// CostTolerance, in percent, is how much dearer than the cheapest
 	// member of a band a member of the same tier may be and still share
 	// its band (Target.Cost): a band takes the cheapest remaining member
@@ -254,9 +260,11 @@ type Pool[T any] struct {
 	equalVersion uint64 // changes when SetConfig installs a comparator
 	guard        ejectionGuard
 	clock        timeshim.Clock
+	own          Cohort // the cohort of a pool configured without one
 
 	mu       sync.Mutex
 	cfg      settings[T]
+	cohort   *Cohort    // the cohort the pool has joined; nil once closed
 	byID     idIndex[T] // written under mu, read without
 	order    []*Backend[T]
 	subs     []*subscriber[T]  // copy on write
@@ -572,6 +580,7 @@ func New[T any](cfg Config) *Pool[T] {
 	}
 	epoch := p.clock.Now()
 	p.cfg.outlier = newOutlierParams(cfg.Outlier, p.clock, epoch)
+	p.cfg.outlier.cohort = p.joinLocked(cfg.Cohort)
 	p.retry.Store(newRetryParams(cfg.Retry, p.clock, epoch))
 	p.setLocked(cfg)
 	p.view.Store(&view[T]{err: ErrNoBackends})
@@ -628,6 +637,7 @@ func (p *Pool[T]) SetConfig(cfg Config) error {
 	old := p.cfg.outlier
 	op := newOutlierParams(cfg.Outlier, p.clock, old.epoch)
 	op.seq = old.seq + 1
+	op.cohort = p.joinLocked(cfg.Cohort)
 	p.cfg.outlier = op
 	rp := newRetryParams(cfg.Retry, p.clock, p.retry.Load().epoch)
 	if oldRetry := p.retry.Load(); oldRetry.window == rp.window {
@@ -644,6 +654,33 @@ func (p *Pool[T]) SetConfig(cfg Config) error {
 		b.core.det.setParams(op)
 	}
 	return nil
+}
+
+// joinLocked moves the pool to cohort c, or to its own one if c is nil,
+// and returns the cohort joined. The cohort's mutex nests inside mu.
+func (p *Pool[T]) joinLocked(c *Cohort) *Cohort {
+	if c == nil {
+		c = &p.own
+	}
+	if p.cohort != c {
+		if p.cohort != nil {
+			p.cohort.leave(p)
+		}
+		c.join(p)
+		p.cohort = c
+	}
+	return c
+}
+
+// eligibleBesides implements cohortMember. It reads the members through
+// the lock-free index; removed members are not eligible.
+func (p *Pool[T]) eligibleBesides(d *OutlierDetector) bool {
+	for b := range p.byID.all() {
+		if &b.core.det != d && b.core.eligible() {
+			return true
+		}
+	}
+	return false
 }
 
 // equalFunc returns the comparison of target values for cfg.Equal.
@@ -1732,6 +1769,16 @@ func (x *idIndex[T]) load(id string) *Backend[T] {
 	return bk
 }
 
+// all yields the members without a lock.
+func (x *idIndex[T]) all() iter.Seq[*Backend[T]] {
+	return func(yield func(*Backend[T]) bool) {
+		x.m.Range(func(_, v any) bool {
+			b, _ := v.(*Backend[T])
+			return b == nil || yield(b)
+		})
+	}
+}
+
 func (x *idIndex[T]) store(b *Backend[T]) { x.m.Store(b.id, b) }
 
 func (x *idIndex[T]) delete(id string) { x.m.Delete(id) }
@@ -1811,6 +1858,8 @@ func (p *Pool[T]) Close() {
 	}
 	p.subs = nil
 	members := slices.Clone(p.order)
+	p.cohort.leave(p)
+	p.cohort = nil
 	p.mu.Unlock()
 	for _, b := range members {
 		b.core.det.Close()

@@ -30,7 +30,8 @@ const (
 	// failure-rate rule only, so it ejects a backend only once
 	// OutlierConfig.MinRequests requests have been seen, and it neither
 	// extends nor resets the run of consecutive failures. A half-open
-	// backend that answers a trial with it is ejected again. It is not
+	// backend that answers a trial with it is ejected again. In a Pool it
+	// never ejects the last eligible member of the pool's Cohort. It is not
 	// retried.
 	Degraded
 )

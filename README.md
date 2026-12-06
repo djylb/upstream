@@ -358,6 +358,13 @@ that may be ejected or half-open at once, so a fault that all backends share
 cannot eject them all; refused ejections are counted in
 `OutlierStatus.Refused`.
 
+A `Degraded` outcome never ejects the last eligible member of the pool's
+`Cohort`: pools that stand in for one another, such as the per-target pools of
+one service, share a `Cohort` through `Config.Cohort` (a pool given none forms
+its own). Passive ejections within a cohort are serialized, so the check and
+the ejection are one step even when members answer `Degraded`, or fail, at
+the same time. Failures still eject the last member.
+
 `OutlierDetector` is the same logic for a single target, usable without a pool:
 `Admit` before a request, `Record` its outcome after.
 
