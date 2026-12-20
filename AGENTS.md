@@ -7,7 +7,8 @@
 - Only the standard library and `timeshim`, also for tests. The root
   package imports neither net nor net/http, and `upnet` not net/http;
   register every new package in `deps_test.go`.
-- Picks are lock-free and allocation-free: membership and health changes
+- Picks are allocation-free, and lock-free except for exact long weighted
+  cycles and restricted weighted picks: membership and health changes
   publish a new immutable view atomically.
 - Callbacks (subscribers, `OnResult`, `OnChange`, `OnRemove`, balancer hooks,
   probes, target functions of `Watch` and `Attach`) never run under a lock,

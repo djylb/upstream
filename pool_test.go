@@ -29,7 +29,7 @@ func targets(ids ...string) []Target[string] {
 func ordered(ids ...string) []Target[string] {
 	ts := targets(ids...)
 	for i := range ts {
-		ts[i].Priority = i
+		ts[i].Priority = int64(i)
 	}
 	return ts
 }
@@ -115,12 +115,8 @@ func TestPoolBasics(t *testing.T) {
 
 func TestPoolInvalidTargets(t *testing.T) {
 	p := newTestPool(t, Config{}, "a")
-	tooHeavy := int64(MaxWeight)
-	tooHeavy++ // negative where int has 32 bits, which is invalid too
 	for _, ts := range [][]Target[string]{
 		{{ID: ""}},
-		{{ID: "x", Weight: -1}},
-		{{ID: "x", Weight: int(tooHeavy)}},
 		{{ID: "x"}, {ID: "x"}},
 	} {
 		if err := p.Sync(ts); !errors.Is(err, ErrInvalidTarget) {
@@ -282,7 +278,7 @@ func TestPoolDrain(t *testing.T) {
 }
 
 func TestPoolHealthAndFallback(t *testing.T) {
-	for _, fb := range []Fallback{FallbackNone, FallbackAll} {
+	for _, fb := range []Fallback{FallbackNone, FallbackAll, FallbackLowest} {
 		p := newTestPool(t, Config{Fallback: fb}, "a", "b")
 		a, _ := p.Backend("a")
 		b, _ := p.Backend("b")
@@ -294,13 +290,14 @@ func TestPoolHealthAndFallback(t *testing.T) {
 			t.Fatalf("status %+v", a.Status())
 		}
 		p.ReportCheck(b, HealthDown, CheckResult{})
-		_, err := p.Pick()
+		lease, err := p.Pick()
+		lease.Release(Neutral)
 		switch fb {
 		case FallbackNone:
 			if !errors.Is(err, ErrUnavailable) {
 				t.Fatalf("all down: %v, want ErrUnavailable", err)
 			}
-		case FallbackAll:
+		case FallbackAll, FallbackLowest:
 			if err != nil {
 				t.Fatalf("panic mode: %v", err)
 			}
@@ -530,7 +527,7 @@ func testPickAllocs(t *testing.T, name string, b Balancer, n int) {
 		p := New[string](Config{Balancer: b, Outlier: OutlierConfig{ConsecutiveFailures: 1000}})
 		ts := make([]Target[string], n)
 		for i := range ts {
-			ts[i] = Target[string]{ID: strconv.Itoa(i), Weight: i%3 + 1}
+			ts[i] = Target[string]{ID: strconv.Itoa(i), Weight: u64(i%3 + 1)}
 		}
 		if err := p.Sync(ts); err != nil {
 			t.Fatal(err)
@@ -577,7 +574,8 @@ func TestConcurrentUpdatesWhilePicking(t *testing.T) {
 			tiered := func(ids ...string) []Target[string] {
 				ts := targets(ids...)
 				for i := range ts {
-					ts[i].Priority = i % 2
+					ts[i].Priority = int64(i % 2)
+					ts[i].Weight = MaxWeight - u64(i)
 					ts[i].MaxInFlight = i % 3
 				}
 				return ts
@@ -621,7 +619,7 @@ func TestConcurrentUpdatesWhilePicking(t *testing.T) {
 					case 0:
 						_ = p.Sync(tiered(ids[:1+i%len(ids)]...))
 					case 1:
-						_ = p.Put(Target[string]{ID: id, Weight: i%5 + 1, Priority: i % 3, MaxInFlight: i % 4})
+						_ = p.Put(Target[string]{ID: id, Weight: u64(i%5 + 1), Priority: int64(i % 3), MaxInFlight: i % 4})
 					case 6:
 						if b, ok := p.Backend(id); ok {
 							if i%2 == 0 {

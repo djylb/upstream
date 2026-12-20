@@ -14,7 +14,7 @@ var ErrClosed = errors.New("health: checker closed")
 // Attach makes group g of c follow the membership of pool: every member is
 // checked with the Target that target returns for it, and every result is
 // reported through a dedicated Pool.ReportCheckFrom source. Its Down verdict
-// takes the member out of normal rotation. FallbackAll may bypass health
+// takes the member out of normal rotation. Health fallback may bypass health
 // verdicts. A nil target checks each member's address,
 // as upstream.AddressOf finds it, over TCP; for a pool whose values have
 // no address, Attach returns upstream.ErrNoAddress. Attach returns

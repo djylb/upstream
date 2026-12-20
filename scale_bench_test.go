@@ -116,7 +116,7 @@ func BenchmarkStateChange(b *testing.B) {
 					b.Cleanup(p.Close)
 					ts := make([]Target[int], n)
 					for i := range ts {
-						ts[i] = Target[int]{ID: "backend-" + strconv.Itoa(i), Priority: i % tiers}
+						ts[i] = Target[int]{ID: "backend-" + strconv.Itoa(i), Priority: int64(i % tiers)}
 					}
 					if err := p.Sync(ts); err != nil {
 						b.Fatal(err)

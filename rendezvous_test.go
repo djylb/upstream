@@ -151,7 +151,7 @@ func BenchmarkRendezvousPick(b *testing.B) {
 				for i := range c {
 					c[i] = Candidate{ID: "backend-" + strconv.Itoa(i), Weight: 1}
 					if name == "weighted" {
-						c[i].Weight = i%4 + 1
+						c[i].Weight = u64(i%4 + 1)
 					}
 				}
 				p := Rendezvous(RendezvousConfig{}).Build(c)

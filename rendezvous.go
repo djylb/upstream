@@ -2,8 +2,8 @@ package upstream
 
 import (
 	"encoding/binary"
-	"math"
 	"math/bits"
+	"math/rand/v2"
 	"slices"
 )
 
@@ -20,8 +20,8 @@ type RendezvousConfig struct {
 // highest-random-weight (rendezvous) hashing.
 //
 // For a key k and a candidate with ID id and weight w, the score is
-// -w / ln(u), where u in (0, 1) comes from the top 53 bits of
-// SipHash-2-4(Key, k ‖ id). The candidate with the highest score wins, and
+// -w / ln(u), where u = (2h+1)/2⁶⁵ and h = SipHash-2-4(Key, k ‖ id).
+// The candidate with the highest score wins, and
 // equal scores go to the smaller ID, so the choice depends only on the key,
 // the IDs, the weights and cfg.Key, never on the order of the candidates or
 // on the process. A candidate wins a share of the keys proportional to its
@@ -31,7 +31,7 @@ type RendezvousConfig struct {
 //
 // Pick hashes the key it is given again, so any 64-bit key works. A first
 // pick costs one hash per candidate and does not allocate. Retries
-// (attempts above 0) rank all candidates, O(n log n), and return the next
+// (attempts above 0) take expected O(n log n) time and return the next
 // best candidates in score order, the ones the key
 // would move to if the earlier ones left; attempts past the last candidate
 // start over. Unlike ConsistentHash, nothing is precomputed beyond the
@@ -50,7 +50,7 @@ type rendezvousMember struct {
 	id     string
 	words  []uint64
 	last   uint64
-	weight float64
+	weight uint64
 }
 
 func (r rendezvous) Build(c []Candidate) Picker {
@@ -85,7 +85,7 @@ func (r rendezvous) newPicker(members []rendezvousMember) *rendezvousPicker {
 
 func newRendezvousMember(c *Candidate) rendezvousMember {
 	id := c.ID
-	m := rendezvousMember{id: id, weight: float64(c.weight())}
+	m := rendezvousMember{id: id, weight: c.weight()}
 	for len(id) >= 8 {
 		m.words = append(m.words, leUint64(id))
 		id = id[8:]
@@ -163,25 +163,37 @@ func sipRound(v0, v1, v2, v3 uint64) (uint64, uint64, uint64, uint64) {
 	return v0, v1, v2, v3
 }
 
-// score is -w / ln(u) for u in (0, 1) taken from the top 53 bits of h,
-// which float64 holds exactly. With equal weights it is the 53 bits
-// themselves, which order candidates as the score would, without the
-// logarithm.
-func (p *rendezvousPicker) score(h uint64, w float64) float64 {
-	if p.equal {
-		return float64(h >> 11)
-	}
-	return -w / math.Log(min((float64(h>>11)+0.5)/(1<<53), math.Nextafter(1, 0)))
+// Keep the original hash for exact comparisons inside the error bound.
+type hrwScore struct {
+	h    uint64
+	cost float64
 }
 
-// beats reports whether (score a, member i) ranks before (score b, member
-// j): higher score first, then smaller ID, then lower index.
-func (p *rendezvousPicker) beats(a float64, i int, b float64, j int) bool {
-	if a != b {
-		return a > b
+func (p *rendezvousPicker) score(h, w uint64) hrwScore {
+	if p.equal {
+		return hrwScore{h: h}
 	}
-	if x, y := p.members[i].id, p.members[j].id; x != y {
-		return x < y
+	return hrwScore{h: h, cost: logCost(h) / float64(w)}
+}
+
+func (p *rendezvousPicker) beats(a hrwScore, i int, b hrwScore, j int) bool {
+	x, y := &p.members[i], &p.members[j]
+	switch {
+	case x.weight == y.weight:
+		if a.h != b.h {
+			return a.h > b.h
+		}
+	case a.h == b.h:
+		return x.weight > y.weight
+	case a.cost*1.0000001 < b.cost:
+		return true
+	case b.cost*1.0000001 < a.cost:
+		return false
+	default:
+		return exactHRW(a.h, y.weight, b.h, x.weight, nil, 0)
+	}
+	if x.id != y.id {
+		return x.id < y.id
 	}
 	return i < j
 }
@@ -195,14 +207,64 @@ func (p *rendezvousPicker) Pick(key uint64, attempt int) int {
 	if attempt == 0 {
 		return p.best(key, nil)
 	}
+	if n > rankStack {
+		return p.selectRank(key, attempt)
+	}
 	var buf [rankStack]rankEntry
 	return p.ranked(key, buf[:0])[attempt].index
+}
+
+// selectRank narrows the range of possible answers without a ranking
+// buffer. Each pass samples a uniform pivot inside the remaining range
+// and counts its absolute rank. Only the work depends on the random
+// draws. Pool retries use best instead, with their known exclusions.
+func (p *rendezvousPicker) selectRank(key uint64, rank int) int {
+	lo, hi := rankEntry{index: -1}, rankEntry{index: -1}
+	pivot := p.entry(key, rand.IntN(len(p.members)))
+	for {
+		before := 0
+		var above, below rankEntry
+		na, nb := 0, 0
+		for i := range p.members {
+			if i == pivot.index {
+				continue
+			}
+			x := p.entry(key, i)
+			if p.beats(x.score, i, pivot.score, pivot.index) {
+				before++
+				if lo.index < 0 || p.beats(lo.score, lo.index, x.score, i) {
+					na++
+					if rand.IntN(na) == 0 {
+						above = x
+					}
+				}
+			} else if hi.index < 0 || p.beats(x.score, i, hi.score, hi.index) {
+				nb++
+				if rand.IntN(nb) == 0 {
+					below = x
+				}
+			}
+		}
+		switch {
+		case before == rank:
+			return pivot.index
+		case before > rank:
+			hi, pivot = pivot, above
+		default:
+			lo, pivot = pivot, below
+		}
+	}
+}
+
+func (p *rendezvousPicker) entry(key uint64, i int) rankEntry {
+	m := &p.members[i]
+	return rankEntry{score: p.score(p.hash(key, m), m.weight), index: i}
 }
 
 // best returns the highest-ranked eligible index, or -1 if none qualifies.
 func (p *rendezvousPicker) best(key uint64, eligible func(int) bool) int {
 	best := -1
-	var score float64
+	var score hrwScore
 	for i := range p.members {
 		if eligible != nil && !eligible(i) {
 			continue
@@ -218,7 +280,7 @@ func (p *rendezvousPicker) best(key uint64, eligible func(int) bool) int {
 
 // Rank writes the candidates in score order, as Pick returns them for
 // attempts 0 to n-1: one hash per candidate and a sort, O(n log n), where
-// calling Pick for every attempt would cost O(n²) hashes. It allocates only
+// calling Pick for every attempt would cost at least quadratic work. It allocates only
 // for more than rankStack candidates.
 func (p *rendezvousPicker) Rank(key uint64, dst []int) {
 	var buf [rankStack]rankEntry
@@ -229,7 +291,7 @@ func (p *rendezvousPicker) Rank(key uint64, dst []int) {
 
 // rankEntry is a candidate's score for one key.
 type rankEntry struct {
-	score float64
+	score hrwScore
 	index int
 }
 
@@ -243,8 +305,7 @@ const rankStack = 64
 func (p *rendezvousPicker) ranked(key uint64, buf []rankEntry) []rankEntry {
 	r := slices.Grow(buf, len(p.members))[:len(p.members)]
 	for i := range p.members {
-		m := &p.members[i]
-		r[i] = rankEntry{score: p.score(p.hash(key, m), m.weight), index: i}
+		r[i] = p.entry(key, i)
 	}
 	slices.SortFunc(r, func(a, b rankEntry) int {
 		switch {

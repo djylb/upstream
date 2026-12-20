@@ -7,7 +7,7 @@ every connection or request, tracks backend health actively (probes) and
 passively (real traffic), drains and removes backends gracefully, and reports
 the state of every backend.
 
-- Lock-free, allocation-free picks; membership and health changes publish a new
+- Allocation-free picks. Membership and health changes publish a new
   immutable view atomically, so updates never disturb picks in flight.
 - Balancers: round-robin, smooth weighted round-robin, weighted random,
   power-of-two-choices, least connections and consistent hashing with
@@ -109,7 +109,7 @@ that must reach that backend, such as the continuation of a session. It
 applies the same checks as a pick: it fails with `ErrUnavailable` when the
 backend is draining, offline, down, ejected or out of trial slots, with
 `ErrSaturated` at its `MaxInFlight`, and with `ErrUnknownBackend` when no
-member has the ID. Like `Pick`, it takes no lock and does not allocate.
+member has the ID. It takes no lock and does not allocate.
 
 ### Retries
 
@@ -148,6 +148,19 @@ err := req.Do(ctx, func(l *upstream.Lease[string]) (retry bool, err error) {
 	return false, nil
 })
 ```
+
+For nested pools, call `req.Refuse(id)` before `Next` to exclude a member
+whose inner pool cannot serve this request. The exclusion follows the ID
+across updates and consumes no attempt. `req.Reason(id)` checks normal
+admission now. It returns `Eligible`, `AlreadyTried`, `Refused`, `Offline`,
+`AtCapacity`, `Unhealthy` or `OutsidePriority`. A drain or exhausted trial
+slots also yield `Refused`. The result can change as other requests release
+leases. Health fallback never overrides an explicit refusal.
+
+The built-in balancers retry among the remaining members. Hash pickers
+follow their key order, least connections compares the remaining loads,
+and weighted round-robin keeps a separate smooth cycle for a restricted
+set. A change to that set starts a fresh restricted cycle.
 
 ### Dialing and HTTP
 
@@ -213,23 +226,25 @@ client := &http.Client{Transport: &uphttp.RoundTripper[string]{
 | `RoundRobin()`         | Cycles in order, ignores weights.                                         |
 | `WeightedRoundRobin()` | Smooth weighted round-robin (the default): exact proportions, picks spread through the cycle. |
 | `Random()`             | Weighted random, constant time.                                           |
-| `PowerOfTwo()`         | Two random candidates, the one with fewer requests in flight per weight.  |
-| `LeastConn()`          | Fewest requests in flight per weight, random tie-break; scans all.        |
+| `PowerOfTwo()`         | Two random candidates, comparing projected load after admission.  |
+| `LeastConn()`          | Lowest in-flight count divided by weight, with a random starting point.        |
 | `ConsistentHash(cfg)`  | Hash ring keyed by `PickKey`/`PickHash`; optional bounded loads.          |
 | `Rendezvous(cfg)`      | Weighted rendezvous (HRW) hashing with a SipHash key: key-affine, proportional to weight, minimal movement when members change; no ring to build. |
 
-Consistent hashing places backends by ID, so every process with the same IDs
-maps a key to the same backend, and adding or removing one of n backends moves
-only about 1/n of the keys. With `LoadFactor` set, a backend already carrying
+Consistent hashing places backends by ID. Processes with the same IDs,
+weights and configuration agree on the ring. A membership change may
+also change how many points each remaining member owns. With `LoadFactor` set, a backend already carrying
 that multiple of its fair share is passed over for the next one on the ring.
 
 A `Balancer` builds a `Picker` from `Candidate` values and can be used without
 a pool. Implement the two interfaces for custom strategies. A candidate carries
 the backend's in-flight count and moving average latency, both read live at
 pick time, and `Meta`, which a pool sets to the `*Backend[T]`: a zone-aware or
-least-latency balancer reads what it needs from there. A pool builds one picker
-per tier and calls `Build` for a tier only when its candidates change, never
-two at once, and coalesces changes that arrive during a build into one more. A balancer whose build does work per
+least-latency balancer reads what it needs from there. A pool builds a picker
+per cost band in each tier. When `FallbackAll` can expand the candidate set,
+the pool prepares pickers for that set too. Builds never overlap for one
+pool. Changes that arrive during a build coalesce into one more build.
+A balancer whose build does work per
 candidate also implements `Updater`: the pool then hands it the previous picker
 and a `Delta`, the positions of the candidates that left and joined, so that
 it redoes only the work for those. `Rendezvous` prepares only the new
@@ -243,7 +258,7 @@ the pick, a final scan tries each remaining member.
 
 ### Tiers
 
-`Target.Priority` puts backends in tiers; lower values are preferred and the
+`Target.Priority` is a signed 64-bit tier number. Lower values are preferred and the
 default, 0, puts every backend in one tier. A pick goes to the most preferred
 tier that has an eligible backend and is balanced within that tier by the
 pool's balancer. It moves to the next tier when no backend of the tier can
@@ -330,6 +345,11 @@ change. A backend that comes back online ramps up under slow start.
 
 - `FallbackNone` (default): `Pick` returns `ErrUnavailable` when no member can
   take the request.
+- `FallbackLowest` (configuration name `lowest`) bypasses health only when
+  every open member is down or ejected. It chooses the lowest usable
+  priority, respecting capacity and `Overflow`. Once a request takes such
+  a lease, further all-down retries stay in that priority, even after
+  exhausting its members. Healthy routing resumes on recovery.
 - `FallbackAll`: panic mode. `Pick` chooses among all members that are
   neither draining nor offline, ignoring health, on the grounds that a signal
   marking everything down is more often wrong than right; tiers still apply.
@@ -452,7 +472,7 @@ state and the routing state. A lease reported before release contributes to
 both the in-flight count and its outcome count. Concurrent reads of several
 counters can observe different instants.
 `Available` counts the members that are eligible for traffic, for readiness
-checks; it is zero in panic mode, when `FallbackAll` still lets picks through.
+checks. It is zero when the routing view bypasses health.
 
 ## Health checks on their own
 
@@ -615,16 +635,23 @@ a member's value, weight, priority, in-flight cap or cost changes.
 
 ## Limits
 
-- Weights range from 1 to `MaxWeight` (2³¹−1); zero means 1.
-- Smooth weighted round-robin precomputes its cycle when the cycle times the
-  number of backends is at most 2²²; beyond that, which takes extreme weight
-  ratios, it picks at random by weight, lock-free, so proportions hold on
-  average.
+- `Target.Weight` and `Candidate.Weight` accept the full `uint64` range.
+  Zero defaults to one. Use a drain to stop traffic. Slow start rounds
+  down to an integer, with a minimum of one.
+- Equal weights use an atomic counter. Smooth weighted round-robin
+  precomputes the cycle when its reduced length times the number of
+  members is at most 2²². Both paths are lock-free for ordinary picks.
+  Longer cycles keep linear space and update one credit per distinct
+  weight. Restricted cycles scan the members. These credit updates
+  serialize within their picker so each pick sees a complete step.
+- Rendezvous uses all 64 hash bits. For hash `h` the score is
+  `-weight / ln((2h+1)/2^65)`. Close comparisons refine the logarithm
+  bounds until the order is certain. The ring instead rounds proportional
+  point counts to the nearest integer, halves up, with at least one per ID.
 - Bounded-load consistent hashing reads every backend's in-flight count on
   each pick. Ring retries visit distinct owners without allocating.
-- A `Request` allocates from the fifth attempt of one request on, and past 36
-  attempts keeps the backends it tried in a map; `Pool.Do` does not allocate,
-  `Request.Do` allocates once.
+- A `Request` stores four tried IDs and four explicitly refused IDs inline.
+  Each list grows on its fifth ID and uses a map past 36 IDs.
 - Slow start works through weights within a tier, so it has no effect with
   `RoundRobin`, on a backend alone in its tier, or between tiers: traffic
   moves back to a recovered tier at once.

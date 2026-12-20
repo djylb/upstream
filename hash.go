@@ -3,6 +3,7 @@ package upstream
 import (
 	"cmp"
 	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -25,12 +26,11 @@ type HashConfig struct {
 // ring.
 //
 // Each candidate owns ring points derived from its ID, in number
-// proportional to its weight, and a key belongs to the first point at or
-// after the key's hash. Adding or removing a candidate therefore moves only
-// the keys of the ring segments it gains or loses, about 1/n of all keys,
-// and every process that uses the same IDs maps a key to the same
-// candidate. Retries walk the ring to the next distinct candidates, which
-// are the candidates the key would move to if the earlier ones left.
+// proportional to its weight, rounded to nearest (halves up) with a
+// minimum of one. A key belongs to the first point at or after its hash.
+// Every process with the same configuration, IDs and weights agrees.
+// Retries walk the ring to the next distinct candidates. A membership
+// change can also change the point counts of the remaining candidates.
 //
 // Pick hashes the key it is given again, so any 64-bit key works. Picks do
 // not allocate, including retries. The Balancer is an
@@ -59,23 +59,46 @@ type ringPoint struct {
 
 // ringCounts returns the number of ring points of each candidate and the
 // sum of their weights.
-func (h consistentHash) ringCounts(c []Candidate) (counts []int32, sum int64) {
+func (h consistentHash) ringCounts(c []Candidate) (counts []int32, sum wide) {
 	if len(c) > math.MaxInt32 || len(c) > 0 && h.cfg.VirtualNodes > math.MaxInt/len(c) {
 		panic("upstream: ring size exceeds index range")
 	}
-	for i := range c {
-		sum += c[i].weight()
-	}
-	perUnit := float64(h.cfg.VirtualNodes) * float64(len(c)) / float64(sum)
+	sum = weightSum(c)
+	size := u64(h.cfg.VirtualNodes * len(c))
 	counts = make([]int32, len(c))
 	for i := range c {
-		points := max(math.Round(perUnit*float64(c[i].weight())), 1)
+		points := max(roundRatio(product(size, c[i].weight()), sum), 1)
 		if points > math.MaxInt32 {
 			panic("upstream: ring size exceeds index range")
 		}
 		counts[i] = int32(points)
 	}
 	return counts, sum
+}
+
+// roundRatio rounds a/b to nearest, halves up. The quotient is at
+// most the ring size. The divisor is below 2^127, so doubling a
+// remainder cannot overflow.
+func roundRatio(a, b wide) uint64 {
+	var q uint64
+	var r wide
+	if b.hi == 0 {
+		q, r.lo = bits.Div64(a.hi, a.lo, b.lo)
+	} else {
+		r.lo = a.hi
+		for i := 64; i > 0; i-- {
+			r = r.add(r).plus(a.lo >> (i - 1) & 1)
+			q <<= 1
+			if !r.less(b) {
+				r = r.sub(b)
+				q++
+			}
+		}
+	}
+	if !r.add(r).less(b) {
+		q++
+	}
+	return q
 }
 
 // appendPoints appends the ring points of candidate i.
@@ -188,7 +211,7 @@ func (h consistentHash) Update(prev Picker, c []Candidate, d *Delta) Picker {
 	return h.picker(c, counts, sum, hashes, owners)
 }
 
-func (h consistentHash) picker(c []Candidate, counts []int32, sum int64, hashes []uint64, owners []int32) *ringPicker {
+func (h consistentHash) picker(c []Candidate, counts []int32, sum wide, hashes []uint64, owners []int32) *ringPicker {
 	p := &ringPicker{
 		hashes:     hashes,
 		owners:     owners,
@@ -196,7 +219,7 @@ func (h consistentHash) picker(c []Candidate, counts []int32, sum int64, hashes 
 		counts:     counts,
 		loadPicker: newLoadPicker(c),
 		factor:     h.cfg.LoadFactor,
-		weightSum:  float64(sum),
+		weightSum:  sum,
 		vnodes:     h.cfg.VirtualNodes,
 	}
 	p.gap = make([]int, len(owners))
@@ -222,7 +245,7 @@ type ringPicker struct {
 	ids       []string // for Update
 	counts    []int32  // ring points per candidate, for Update
 	factor    float64
-	weightSum float64
+	weightSum wide
 	vnodes    int
 }
 
@@ -253,18 +276,17 @@ func (p *ringPicker) position(key uint64) int {
 
 // visit considers each owner once, in ring order within each load class.
 func (p *ringPicker) visit(pos int, accept func(int) bool) {
-	var budget float64
+	var total wide
 	if p.factor > 0 {
-		var total float64
+		total.lo = 1
 		for i := range p.weights {
-			total += float64(p.load(i))
+			total = total.plus(p.load(i))
 		}
-		budget = p.factor * (total + 1) / p.weightSum
 	}
 	for pass := range 2 {
 		for j, i := 0, pos; j < len(p.owners); j++ {
 			o := int(p.owners[i])
-			if j < p.gap[i] && p.under(o, budget) == (pass == 0) && accept(o) {
+			if j < p.gap[i] && p.under(o, total) == (pass == 0) && accept(o) {
 				return
 			}
 			i++
@@ -280,8 +302,64 @@ func (p *ringPicker) visit(pos int, accept func(int) bool) {
 
 // under reports whether candidate o carries less than its cap. Without
 // bounded loads every candidate is under its cap.
-func (p *ringPicker) under(o int, budget float64) bool {
-	return p.factor == 0 || float64(p.load(o)) < math.Ceil(budget*float64(p.weights[o]))
+func (p *ringPicker) under(o int, total wide) bool {
+	if p.factor == 0 || math.IsInf(p.factor, 1) {
+		return true
+	}
+	// load * weightSum < total * weight * factor. Decode the exact
+	// binary fraction supplied by the caller. The factor is at least 1.
+	f := math.Float64bits(p.factor)
+	exp := int(f>>52) - 1023 - 52
+	mantissa := f&((1<<52)-1) | (1 << 52)
+	left := extend(p.weightSum, p.load(o))
+	right := extend(total, p.weights[o])
+	right.multiply(mantissa)
+	if exp < 0 {
+		left.shift(-exp)
+	} else if right.shift(exp) {
+		return true
+	}
+	for i := len(left) - 1; i >= 0; i-- {
+		if left[i] != right[i] {
+			return left[i] < right[i]
+		}
+	}
+	return false
+}
+
+// Two sums of products, including the factor's 53 significant bits,
+// need at most 244 bits before applying the exponent.
+type limbs [4]uint64
+
+func extend(a wide, x uint64) limbs {
+	v := limbs{a.lo, a.hi}
+	v.multiply(x)
+	return v
+}
+
+func (v *limbs) multiply(x uint64) {
+	var carry uint64
+	for i, w := range v {
+		hi, lo := bits.Mul64(w, x)
+		lo, c := bits.Add64(lo, carry, 0)
+		v[i], carry = lo, hi+c
+	}
+}
+
+// shift reports overflow, which suffices for the larger side.
+func (v *limbs) shift(n int) bool {
+	for n > 0 {
+		k := min(n, 64)
+		var carry uint64
+		for i, w := range v {
+			v[i], carry = w<<k|carry, w>>(64-k)
+		}
+		if carry != 0 {
+			return true
+		}
+		n -= k
+	}
+	return false
 }
 
 // hashString is 64-bit FNV-1a. It is part of the placement contract of

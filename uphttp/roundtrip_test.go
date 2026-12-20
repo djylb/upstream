@@ -74,7 +74,7 @@ func newTieredRTPool(t *testing.T, cfg upstream.Config, ordered bool, values ...
 	for i, v := range values {
 		ts[i] = upstream.Target[string]{ID: v, Value: v}
 		if ordered {
-			ts[i].Priority = i
+			ts[i].Priority = int64(i)
 		}
 	}
 	if err := p.Sync(ts); err != nil {

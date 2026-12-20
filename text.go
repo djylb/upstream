@@ -66,5 +66,5 @@ func (k *EventKind) UnmarshalText(b []byte) error {
 //
 //goland:noinspection GoMixedReceiverTypes
 func (f *Fallback) UnmarshalText(b []byte) error {
-	return decodeName(f, b, FallbackAll+1, "fallback")
+	return decodeName(f, b, FallbackLowest+1, "fallback")
 }

@@ -317,7 +317,7 @@ func TestNamesRoundTrip(t *testing.T) {
 	if _, err := ParseBalancer("fastest"); err == nil {
 		t.Error("parsed an unknown balancer")
 	}
-	for _, f := range []Fallback{FallbackNone, FallbackAll} {
+	for _, f := range []Fallback{FallbackNone, FallbackAll, FallbackLowest} {
 		if got, err := ParseFallback(f.String()); err != nil || got != f {
 			t.Errorf("ParseFallback(%q) = %v, %v", f, got, err)
 		}
@@ -386,7 +386,7 @@ func FuzzRequest(f *testing.F) {
 		defer p.Close()
 		ts := make([]Target[string], len(weights))
 		for i, w := range weights {
-			ts[i] = Target[string]{ID: strconv.Itoa(i), Weight: int(w), Priority: int(w>>6) % (int(which)%4 + 1)}
+			ts[i] = Target[string]{ID: strconv.Itoa(i), Weight: uint64(w), Priority: int64(w>>6) % (int64(which)%4 + 1)}
 		}
 		if err := p.Sync(ts); err != nil {
 			t.Fatal(err)

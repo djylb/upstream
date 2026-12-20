@@ -12,7 +12,7 @@ func benchPool(b *testing.B, bal Balancer, n int) *Pool[string] {
 	b.Cleanup(p.Close)
 	ts := make([]Target[string], n)
 	for i := range ts {
-		ts[i] = Target[string]{ID: "backend-" + strconv.Itoa(i), Value: strconv.Itoa(i), Weight: i%4 + 1}
+		ts[i] = Target[string]{ID: "backend-" + strconv.Itoa(i), Value: strconv.Itoa(i), Weight: u64(i%4 + 1)}
 	}
 	if err := p.Sync(ts); err != nil {
 		b.Fatal(err)

@@ -45,13 +45,13 @@ var (
 	// member.
 	ErrUnknownBackend = errors.New("upstream: unknown backend")
 
-	// ErrInvalidTarget means a Target has an empty or duplicate ID or a
-	// weight out of range.
+	// ErrInvalidTarget means a Target has an empty or duplicate ID or
+	// a negative MaxInFlight.
 	ErrInvalidTarget = errors.New("upstream: invalid target")
 )
 
 // MaxWeight bounds a Target or Candidate weight.
-const MaxWeight = math.MaxInt32
+const MaxWeight uint64 = math.MaxUint64
 
 // A Target describes a backend to a Pool.
 type Target[T any] struct {
@@ -63,7 +63,7 @@ type Target[T any] struct {
 	// Weight is the backend's relative capacity within its tier, from 0 to
 	// MaxWeight. Zero means 1; to stop sending traffic to a backend, drain
 	// it.
-	Weight int
+	Weight uint64
 
 	// Priority is the backend's tier. Picks go to the tier with the lowest
 	// Priority that has an eligible member, balanced among that tier's
@@ -71,7 +71,7 @@ type Target[T any] struct {
 	// can take the pick; see Config.Overflow for tiers that are full.
 	// Members of different priorities make an active-backup setup. The
 	// default, 0, puts every member in one tier.
-	Priority int
+	Priority int64
 
 	// MaxInFlight, if positive, caps the backend's leases in flight: a
 	// backend at its cap refuses picks, in panic mode too, until a lease
@@ -111,6 +111,12 @@ const (
 	// when every eligible member refuses it, as half-open members out of
 	// trial slots do. Leases picked in panic mode still report outcomes.
 	FallbackAll
+
+	// FallbackLowest bypasses health only when every open member is
+	// unhealthy. The first such lease pins the request to its priority
+	// for subsequent all-down picks. Overflow still controls full tiers
+	// before a priority has been chosen.
+	FallbackLowest
 )
 
 // String returns the name of the fallback, as ParseFallback accepts it.
@@ -122,6 +128,8 @@ func (f Fallback) String() string {
 		return "none"
 	case FallbackAll:
 		return "all"
+	case FallbackLowest:
+		return "lowest"
 	}
 	return "Fallback(" + strconv.Itoa(int(f)) + ")"
 }
@@ -131,8 +139,8 @@ func (f Fallback) String() string {
 //goland:noinspection GoMixedReceiverTypes
 func (f Fallback) MarshalText() ([]byte, error) { return []byte(f.String()), nil }
 
-// ParseFallback returns the Fallback named s: "none" or "all".
-func ParseFallback(s string) (Fallback, error) { return parseName(s, FallbackAll+1, "fallback") }
+// ParseFallback returns the Fallback named s: "none", "all" or "lowest".
+func ParseFallback(s string) (Fallback, error) { return parseName(s, FallbackLowest+1, "fallback") }
 
 // Config configures a Pool. The zero value is a pool with smooth weighted
 // round-robin, no passive health checking, no slow start, no retries and
@@ -222,7 +230,7 @@ type settings[T any] struct {
 const rampScale = 16
 
 // A Pool is a set of backends with a balancer, health state and
-// accounting. Pick and Release are lock-free and do not allocate; updates
+// accounting. Picks do not allocate or lock the pool. Updates
 // to membership and health build a new immutable routing view and publish
 // it atomically, so picks in progress are never disturbed.
 //
@@ -244,9 +252,9 @@ const rampScale = 16
 // other tiers keep their member lists and Pickers. Membership changes
 // compare the pool once, in linear time.
 //
-// The pool starts no goroutines. It owns the passive health timers and the
-// slow-start timer, which Close stops. Pick never locks; Release locks only
-// when its outcome ejects or restores a backend, to rebuild the view.
+// Close stops the passive health and slow-start timers. A long or
+// restricted smooth cycle serializes credit updates within its Picker.
+// Release can trigger a rebuild on ejection or recovery.
 //
 // Locking: mu guards membership and settings and is never held while
 // calling a Balancer, a Clock or an event subscriber. Inside mu the pool
@@ -267,12 +275,12 @@ type Pool[T any] struct {
 	cohort   *Cohort    // the cohort the pool has joined; nil once closed
 	byID     idIndex[T] // written under mu, read without
 	order    []*Backend[T]
-	subs     []*subscriber[T]  // copy on write
-	groups   map[int]*group[T] // members by priority
-	prios    []int             // the keys of groups, ascending
-	touched  []*Backend[T]     // members whose state may have changed since the last commit
-	dirty    bool              // the view is out of date
-	building bool              // a goroutine is building the view
+	subs     []*subscriber[T]    // copy on write
+	groups   map[int64]*group[T] // members by priority
+	prios    []int64             // the keys of groups, ascending
+	touched  []*Backend[T]       // members whose state may have changed since the last commit
+	dirty    bool                // the view is out of date
+	building bool                // a goroutine is building the view
 	closed   bool
 	all      bool // announce the state of every member: settings or membership changed
 
@@ -281,8 +289,9 @@ type Pool[T any] struct {
 	flushing  bool        // guarded by qmu
 
 	// Owned by the building goroutine.
-	built    []builtTier[T] // the latest Picker built for each priority, by ascending priority
-	builtGen uint64         // settings.gen of built
+	built         []builtTier[T] // the latest Picker built for each priority, by ascending priority
+	builtFallback []builtTier[T]
+	builtGen      uint64 // settings.gen of built
 
 	qmu   sync.Mutex
 	queue []delivery[T]
@@ -299,9 +308,10 @@ type view[T any] struct {
 	tiers []tier[T] // by ascending priority; none is empty
 	// fallback, under FallbackAll outside panic mode, holds the members
 	// that are not draining or offline, by tier, for a pick that every
-	// member refuses. Its tiers have no Picker.
+	// member refuses.
 	fallback     []tier[T]
-	eligible     int  // members of tiers, for Available
+	eligible     int  // eligible members before fallback
+	lowest       bool // restrict all-down retries to one priority
 	ignoreHealth bool // panic mode: tiers hold all that are not draining or offline
 	overflow     bool // Config.Overflow
 }
@@ -312,8 +322,9 @@ type tier[T any] struct {
 	picker   Picker
 	ranking  *tierRanking
 	members  []*Backend[T] // the candidates of picker
-	priority int
-	band     int // the cost band within the priority, from 0
+	priority int64
+	limited  bool // capacity or trial slots may restrict the smooth cycle or pair sample
+	band     int  // the cost band within the priority, from 0
 }
 
 // A custom Ranker may use the tier's workspace for one call. Overlapping
@@ -327,13 +338,9 @@ type tierRanking struct {
 // builtTier is a Picker a build made, kept for the next build of its
 // priority to reuse or rebuild.
 type builtTier[T any] struct {
-	picker   Picker
-	ranking  *tierRanking
-	cands    []Candidate
-	priority int
-	band     int
-	members  []*Backend[T] // the tier's members, which the next build compares by identity
-	ramping  bool          // slow start lowered weights: rebuild at the next step
+	tier[T]
+	cands   []Candidate
+	ramping bool
 }
 
 // A group is the members of one priority, with the lists a view takes
@@ -698,8 +705,6 @@ func validate[T any](t Target[T]) error {
 	switch {
 	case t.ID == "":
 		return fmt.Errorf("%w: empty ID", ErrInvalidTarget)
-	case t.Weight < 0 || t.Weight > MaxWeight:
-		return fmt.Errorf("%w: %q: weight %d out of range", ErrInvalidTarget, t.ID, t.Weight)
 	case t.MaxInFlight < 0:
 		return fmt.Errorf("%w: %q: negative MaxInFlight %d", ErrInvalidTarget, t.ID, t.MaxInFlight)
 	}
@@ -931,7 +936,7 @@ func (p *Pool[T]) Resume(id string) bool {
 // ReportCheck records the result of an active health check of b and sets
 // the default source's verdict. The checker applies its rise and fall
 // thresholds before reporting. A Down verdict excludes b from normal
-// rotation. FallbackAll may bypass health. Other sources retain their verdicts.
+// rotation. Health fallback may bypass health. Other sources retain their verdicts.
 // Reports for a backend that has been removed, or replaced by a new
 // member with the same ID, are ignored; ReportCheck reports whether b was
 // a current member of an open pool.
@@ -944,7 +949,7 @@ func (p *Pool[T]) ReportCheck(b *Backend[T], h Health, r CheckResult) bool {
 type CheckSource struct{ _ byte }
 
 // ReportCheckFrom records source's verdict and the latest observation.
-// Any Down excludes b from normal rotation. FallbackAll may bypass health.
+// Any Down excludes b from normal rotation. Health fallback may bypass health.
 // Otherwise, any Up takes precedence over Unknown.
 // An unrecognized health value withdraws the source verdict.
 // A nil source identifies the writer used by ReportCheck.
@@ -1032,7 +1037,7 @@ func (p *Pool[T]) lockMember(b *Backend[T]) bool {
 // several apply, the backend's State is the first in the order
 // StateDraining, StateOffline, StateUnhealthy, StateEjected,
 // StateHalfOpen. Unlike the health verdicts, the mark also holds in panic
-// mode: FallbackAll never picks an offline backend, which also does not
+// mode: health fallback never picks an offline backend, which also does not
 // count towards Config.PanicThreshold.
 //
 // Taking b offline emits EventStateChanged with cause as its Err, or
@@ -1111,13 +1116,13 @@ func (p *Pool[T]) touchLocked(b *Backend[T]) {
 // like the membership change itself.
 func (p *Pool[T]) regroupLocked() {
 	if p.groups == nil {
-		p.groups = make(map[int]*group[T])
+		p.groups = make(map[int64]*group[T])
 	}
-	var next map[int][]*Backend[T]
+	var next map[int64][]*Backend[T]
 	if uniform := len(p.order) > 0 && !slices.ContainsFunc(p.order, func(b *Backend[T]) bool { return b.priority != p.order[0].priority }); uniform {
-		next = map[int][]*Backend[T]{p.order[0].priority: slices.Clone(p.order)} // one tier: no regrouping
+		next = map[int64][]*Backend[T]{p.order[0].priority: slices.Clone(p.order)} // one tier: no regrouping
 	} else {
-		next = make(map[int][]*Backend[T], len(p.groups))
+		next = make(map[int64][]*Backend[T], len(p.groups))
 		for _, b := range p.order {
 			next[b.priority] = append(next[b.priority], b)
 		}
@@ -1211,11 +1216,12 @@ const commitBuilds = 2
 
 // snapshot is what a build needs from the pool's state.
 type snapshot[T any] struct {
-	v         *view[T]        // its tiers have members, and the Pickers to build
-	changes   []tierChange[T] // how each tier of v changed
-	balancer  Balancer
-	gen       uint64
-	slowStart time.Duration
+	v             *view[T]        // its tiers have members, and the Pickers to build
+	shareFallback bool            // all open members are eligible, so one set of pickers suffices
+	changes       []tierChange[T] // how each tier of v changed
+	balancer      Balancer
+	gen           uint64
+	slowStart     time.Duration
 }
 
 // buildLoop builds and publishes views while the view is out of date, at
@@ -1316,9 +1322,15 @@ func (p *Pool[T]) snapshotLocked() snapshot[T] {
 		open += len(g.open)
 	}
 	v.eligible = elig
-	if p.cfg.fallback == FallbackAll && open > 0 && (elig == 0 || int64(elig)*100 < int64(p.cfg.threshold)*int64(open)) {
-		v.ignoreHealth = true
-		v.eligible = open
+	if open > 0 {
+		switch p.cfg.fallback {
+		case FallbackNone:
+		case FallbackLowest:
+			v.lowest = elig == 0
+			v.ignoreHealth = v.lowest
+		case FallbackAll:
+			v.ignoreHealth = elig == 0 || product(u64(elig), 100).less(product(u64(p.cfg.threshold), u64(open)))
+		}
 	}
 	v.tiers = make([]tier[T], 0, len(p.prios))
 	tol := p.cfg.costTol
@@ -1346,12 +1358,15 @@ func (p *Pool[T]) snapshotLocked() snapshot[T] {
 			v.tiers = append(v.tiers, tier[T]{members: b, priority: prio, band: k})
 			s.changes = append(s.changes, ch)
 		}
-		if p.cfg.fallback == FallbackAll && !v.ignoreHealth {
+		if p.cfg.fallback == FallbackAll && !v.ignoreHealth && elig != open {
 			fb := g.openBands.get(g.open, tol)
 			for k, b := range fb {
 				v.fallback = append(v.fallback, tier[T]{members: b, priority: prio, band: k})
 			}
 		}
+	}
+	if p.cfg.fallback == FallbackAll && !v.ignoreHealth && elig == open {
+		s.shareFallback = true
 	}
 	return s
 }
@@ -1382,19 +1397,28 @@ func sameList[T any](a, b []*Backend[T]) bool {
 // start, changed tiers are made again. The Pickers are kept only if every
 // tier builds.
 func (p *Pool[T]) build(s snapshot[T]) {
-	v := s.v
-	if len(v.tiers) == 0 {
-		p.built = nil
-		return
-	}
-	prev := p.built
+	prev, fb := p.built, p.builtFallback
 	if p.builtGen != s.gen {
-		prev = nil
+		prev, fb = nil, nil
+	}
+	built := p.buildTiers(s, s.v.tiers, prev, s.changes)
+	var fallback []builtTier[T]
+	if s.shareFallback {
+		s.v.fallback = s.v.tiers
+	} else {
+		fallback = p.buildTiers(s, s.v.fallback, fb, nil)
+	}
+	p.built, p.builtFallback, p.builtGen = built, fallback, s.gen
+}
+
+func (p *Pool[T]) buildTiers(s snapshot[T], ts []tier[T], prev []builtTier[T], changes []tierChange[T]) []builtTier[T] {
+	if len(ts) == 0 {
+		return nil
 	}
 	upd, updater := s.balancer.(Updater)
-	built := make([]builtTier[T], len(v.tiers))
-	for i := range v.tiers {
-		t := &v.tiers[i]
+	built := make([]builtTier[T], len(ts))
+	for i := range ts {
+		t := &ts[i]
 		for len(prev) > 0 && (prev[0].priority < t.priority || prev[0].priority == t.priority && prev[0].band < t.band) {
 			prev = prev[1:]
 		}
@@ -1403,9 +1427,14 @@ func (p *Pool[T]) build(s snapshot[T]) {
 		if ok {
 			old = prev[0]
 		}
-		ch := s.changes[i]
+		var ch tierChange[T]
+		if changes != nil {
+			ch = changes[i]
+		} else {
+			ch.remake = s.slowStart > 0
+		}
 		if ok && !old.ramping && !ch.remake && sameList(old.members, t.members) {
-			t.picker = old.picker
+			*t = old.tier
 			built[i] = old
 			continue
 		}
@@ -1416,7 +1445,7 @@ func (p *Pool[T]) build(s snapshot[T]) {
 			} else {
 				t.picker = s.balancer.Build(cands)
 			}
-			built[i] = builtTier[T]{picker: t.picker, cands: cands, members: t.members, priority: t.priority, band: t.band}
+			built[i] = t.built(cands, false)
 			continue
 		}
 		cands := make([]Candidate, len(t.members))
@@ -1434,22 +1463,23 @@ func (p *Pool[T]) build(s snapshot[T]) {
 		default:
 			t.picker = s.balancer.Build(cands)
 		}
-		built[i] = builtTier[T]{picker: t.picker, ranking: t.ranking, cands: cands, members: t.members, priority: t.priority, band: t.band, ramping: ramping}
+		built[i] = t.built(cands, ramping)
 	}
-	for i := range v.tiers {
-		t := &v.tiers[i]
-		if r := built[i].ranking; r != nil {
-			t.ranking = r
-			continue
-		}
-		switch rk := t.picker.(type) {
-		case *rendezvousPicker, *ringPicker:
-		case Ranker:
+	return built
+}
+
+// Prepare admission checks and ranking workspace only for changed tiers.
+func (t *tier[T]) built(cands []Candidate, ramping bool) builtTier[T] {
+	switch rk := t.picker.(type) {
+	case *sequencePicker, *smoothPicker, *p2cPicker:
+		t.limited = slices.ContainsFunc(t.members, func(b *Backend[T]) bool { return b.limit > 0 || b.core.det.State() == OutlierHalfOpen })
+	case *rendezvousPicker, *ringPicker:
+	case Ranker:
+		if t.ranking == nil {
 			t.ranking = &tierRanking{ranker: rk, order: make([]int, len(t.members))}
-			built[i].ranking = t.ranking
 		}
 	}
-	p.built, p.builtGen = built, s.gen
+	return builtTier[T]{tier: *t, cands: cands, ramping: ramping}
 }
 
 func candidateOf[T any](b *Backend[T]) Candidate {
@@ -1462,12 +1492,12 @@ func candidateOf[T any](b *Backend[T]) Candidate {
 func (p *Pool[T]) applySlowStart(members []*Backend[T], cands []Candidate, ramp time.Duration) bool {
 	now := p.clock.Now()
 	ramping := false
-	maxWeight := 0
-	fraction := make([]float64, len(members))
+	var maxWeight uint64
+	ticks := make([]time.Duration, len(members))
 	for i, b := range members {
 		c := b.core
 		maxWeight = max(maxWeight, b.weight)
-		fraction[i] = 1
+		ticks[i] = ramp
 		rs := c.rampStart.Load()
 		if rs == &p.pendingRamp && c.rampStart.CompareAndSwap(rs, &now) {
 			rs = &now
@@ -1482,18 +1512,20 @@ func (p *Pool[T]) applySlowStart(members []*Backend[T], cands []Candidate, ramp 
 			c.rampStart.CompareAndSwap(rs, nil)
 			continue
 		}
-		fraction[i] = float64(elapsed) / float64(ramp)
+		ticks[i] = elapsed
 		ramping = true
 	}
 	if !ramping {
 		return false
 	}
-	scale := 1
+	scale := uint64(1)
 	if maxWeight <= MaxWeight/rampScale {
 		scale = rampScale
 	}
 	for i := range cands {
-		cands[i].Weight = max(int(float64(cands[i].Weight*scale)*fraction[i]), 1)
+		hi, lo := bits.Mul64(cands[i].Weight*scale, uint64(max(ticks[i], 0)))
+		weight, _ := bits.Div64(hi, lo, uint64(max(ramp, 1)))
+		cands[i].Weight = max(weight, 1)
 	}
 	p.armRamp(max(ramp/rampScale, time.Millisecond))
 	return true
@@ -1559,7 +1591,7 @@ func (v *view[T]) pick(hash uint64, tried *Request[T]) (Lease[T], error) {
 		return Lease[T]{}, v.err
 	}
 	full := false
-	l, r := pickTiers(v.tiers, hash, tried, v.ignoreHealth, v.overflow, false)
+	l, r := pickTiers(v.tiers, hash, tried, v.ignoreHealth, v.overflow, v.lowest)
 	switch r {
 	case admitted:
 		return l, nil
@@ -1570,7 +1602,7 @@ func (v *view[T]) pick(hash uint64, tried *Request[T]) (Lease[T], error) {
 		full = true
 	case refused:
 	}
-	if l, r = pickTiers(v.fallback, hash, tried, true, v.overflow, true); r == admitted {
+	if l, r = pickTiers(v.fallback, hash, tried, true, v.overflow, false); r == admitted {
 		return l, nil
 	}
 	if full || r == saturated {
@@ -1580,23 +1612,20 @@ func (v *view[T]) pick(hash uint64, tried *Request[T]) (Lease[T], error) {
 }
 
 // pickTiers leases a member of the first of ts that has one that can
-// take the pick, with scan for tiers without a Picker. Without overflow,
+// take the pick. Without overflow,
 // it stops at the end of a priority in which a band was full and returns
 // saturated; the bands of one priority always pass a pick on.
-func pickTiers[T any](ts []tier[T], hash uint64, tried *Request[T], ignoreHealth, overflow, scanOnly bool) (Lease[T], refusal) {
+func pickTiers[T any](ts []tier[T], hash uint64, tried *Request[T], ignoreHealth, overflow, lowest bool) (Lease[T], refusal) {
 	res := refused
 	for i := range ts {
 		t := &ts[i]
+		if lowest && tried != nil && tried.pinned && t.priority != tried.priority {
+			continue
+		}
 		if res == saturated && !overflow && t.priority != ts[i-1].priority {
 			return Lease[T]{}, saturated
 		}
-		var l Lease[T]
-		var r refusal
-		if scanOnly {
-			l, r = scan(t.members, hash, tried, ignoreHealth)
-		} else {
-			l, r = t.pick(hash, tried, ignoreHealth)
-		}
+		l, r := t.pick(hash, tried, ignoreHealth)
 		switch r {
 		case admitted:
 			return l, admitted
@@ -1611,54 +1640,21 @@ func pickTiers[T any](ts []tier[T], hash uint64, tried *Request[T], ignoreHealth
 // pick leases a member of t not in tried. It returns saturated if no
 // member took the pick and one of them refused because it was full.
 func (t *tier[T]) pick(hash uint64, tried *Request[T], ignoreHealth bool) (Lease[T], refusal) {
-	n := len(t.members)
-	if l, ok := t.try(t.picker.Pick(hash, 0), tried, ignoreHealth); ok {
-		return l, admitted
-	}
-	switch p := t.picker.(type) {
-	case *ringPicker:
-		var lease Lease[T]
-		p.visit(p.position(hash), func(i int) bool {
-			var ok bool
-			lease, ok = t.try(i, tried, ignoreHealth)
-			return ok
-		})
-		if lease.b != nil {
-			return lease, admitted
-		}
-	case *rendezvousPicker:
-		// Rank the remaining candidates once. If the winner's admission
-		// changes during scoring, the final scan still makes progress.
-		best := p.best(hash, func(i int) bool {
-			b := t.members[i]
-			return (tried == nil || !tried.has(b.id)) && !b.full() && b.core.canRoute(ignoreHealth)
-		})
-		if best >= 0 {
-			if l, ok := t.try(best, tried, ignoreHealth); ok {
-				return l, admitted
-			}
-		}
-	default:
-		if rk := t.ranking; rk != nil && rk.busy.CompareAndSwap(false, true) {
-			if l, ok := t.ranked(rk, hash, tried, ignoreHealth); ok {
-				return l, admitted
-			}
-		} else {
-			for attempt := 1; attempt < n; attempt++ {
-				if l, ok := t.try(t.picker.Pick(hash, attempt), tried, ignoreHealth); ok {
-					return l, admitted
-				}
-			}
+	if tried == nil && (!t.limited || !slices.ContainsFunc(t.members, func(b *Backend[T]) bool {
+		return b.full() || !b.core.canRoute(ignoreHealth)
+	})) {
+		if l, ok := t.try(t.picker.Pick(hash, 0), nil, ignoreHealth); ok {
+			return l, admitted
 		}
 	}
-	return scan(t.members, hash, tried, ignoreHealth)
+	return t.filtered(hash, tried, ignoreHealth)
 }
 
 // ranked holds the tier's scratch space until all indices have been consumed.
-func (t *tier[T]) ranked(rk *tierRanking, hash uint64, tried *Request[T], ignoreHealth bool) (Lease[T], bool) {
+func (t *tier[T]) ranked(rk *tierRanking, start int, hash uint64, tried *Request[T], ignoreHealth bool) (Lease[T], bool) {
 	defer rk.busy.Store(false)
 	rk.ranker.Rank(hash, rk.order)
-	for _, i := range rk.order[1:] {
+	for _, i := range rk.order[start:] {
 		if l, ok := t.try(i, tried, ignoreHealth); ok {
 			return l, true
 		}
@@ -1669,7 +1665,7 @@ func (t *tier[T]) ranked(rk *tierRanking, hash uint64, tried *Request[T], ignore
 // try leases member i of t unless tried has it or it refuses.
 func (t *tier[T]) try(i int, tried *Request[T], ignoreHealth bool) (Lease[T], bool) {
 	b := t.members[i]
-	if tried != nil && tried.has(b.id) {
+	if tried != nil && tried.excludes(b.id) {
 		return Lease[T]{}, false
 	}
 	tk, r := b.acquire(ignoreHealth)
@@ -1695,7 +1691,7 @@ func scan[T any](bs []*Backend[T], hash uint64, tried *Request[T], ignoreHealth 
 			i -= n
 		}
 		b := bs[i]
-		if tried != nil && tried.has(b.id) {
+		if tried != nil && tried.excludes(b.id) {
 			continue
 		}
 		t, r := b.acquire(ignoreHealth)
@@ -1739,7 +1735,7 @@ func (p *Pool[T]) Backend(id string) (*Backend[T], bool) {
 // ErrUnavailable, and one at its Target.MaxInFlight with ErrSaturated. In
 // panic mode it ignores health as Pick does. Acquire returns
 // ErrUnknownBackend if there is no such member and ErrClosed once the pool
-// is closed. Like Pick, it does not lock or allocate.
+// is closed. It does not lock or allocate.
 func (p *Pool[T]) Acquire(id string) (Lease[T], error) {
 	v := p.view.Load()
 	if errors.Is(v.err, ErrClosed) {
@@ -1802,7 +1798,7 @@ func (p *Pool[T]) Len() int {
 // down and not ejected, in every tier. A half-open member counts although
 // it takes only its trial requests, and a full one although it takes no
 // pick until a lease is released. Available is zero while the pool is empty or closed and in
-// panic mode, when Pick, under FallbackAll, still picks among members that
+// health fallback, when Pick can still pick among members that
 // are not eligible; a readiness check that should fail in panic mode tests
 // Available() > 0.
 func (p *Pool[T]) Available() int {

@@ -12,7 +12,7 @@ import (
 func candidates(weights ...int) []Candidate {
 	c := make([]Candidate, len(weights))
 	for i, w := range weights {
-		c[i] = Candidate{InFlight: new(atomic.Int64), ID: "b" + strconv.Itoa(i), Weight: w}
+		c[i] = Candidate{InFlight: new(atomic.Int64), ID: "b" + strconv.Itoa(i), Weight: u64(w)}
 	}
 	return c
 }
@@ -75,15 +75,6 @@ func TestWeightedRoundRobinCounts(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestWeightedRoundRobinLongCycle(t *testing.T) {
-	weights := []int{MaxWeight, MaxWeight - 1, MaxWeight / 3}
-	p := WeightedRoundRobin().Build(candidates(weights...))
-	if _, ok := p.(*aliasPicker); !ok {
-		t.Fatalf("picker is %T, want the weighted random fallback", p)
-	}
-	assertShares(t, countPicks(p, 3, 100000), weights, 0.01)
 }
 
 func assertShares(t *testing.T, got []int, weights []int, tolerance float64) {
@@ -149,15 +140,6 @@ func TestLeastConn(t *testing.T) {
 
 	// Ties are broken at random.
 	assertShares(t, countPicks(LeastConn().Build(candidates(1, 1, 1, 1)), 4, 40000), []int{1, 1, 1, 1}, 0.02)
-
-	// Retries pick at random.
-	seen := make(map[int]bool)
-	for range 200 {
-		seen[p.Pick(0, 1)] = true
-	}
-	if len(seen) != 3 {
-		t.Fatalf("retries reached %d candidates, want 3", len(seen))
-	}
 }
 
 func hashOwners(b Balancer, c []Candidate, keys []uint64) []string {
@@ -318,7 +300,7 @@ func FuzzBalancers(f *testing.F) {
 		counts := make([]int, len(c))
 		g, sum := 0, 0
 		for _, w := range ws {
-			g = int(gcd(int64(g), int64(max(w, 1))))
+			g = index(gcd(u64(g), u64(max(w, 1))))
 		}
 		for _, w := range ws {
 			sum += max(w, 1) / g
@@ -379,7 +361,7 @@ func TestConsistentHashRebuildMatchesBuild(t *testing.T) {
 				cands = slices.Insert(cands, k, Candidate{ID: "c" + strconv.Itoa(next), Weight: 1})
 				next++
 			case 2:
-				cands[k].Weight = 1 + r.IntN(4)
+				cands[k].Weight = 1 + r.Uint64N(4)
 			case 3:
 				r.Shuffle(len(cands), func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
 			}

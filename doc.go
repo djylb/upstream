@@ -35,9 +35,10 @@
 // [Lease.Observe] feeds the backend's latency. [Pool.Do] picks, runs a
 // function and releases, retrying failures on other backends as
 // [RetryConfig] allows, within a retry budget; a [Request] does the same
-// for leases that outlive a function. Picks are lock-free and do not
-// allocate: they read an immutable routing view that changes rebuild and
-// publish atomically, so updates never disturb picks in flight. Updates
+// for leases that outlive a function. Picks read an immutable routing
+// view published atomically.
+// Built-in picks do not allocate. Long or restricted smooth cycles
+// serialize credit updates within the picker. Updates
 // that change no routing rebuild nothing, and rebuilds that overlap are
 // coalesced. [Pool.SetConfig] changes the balancer, health, retry and
 // fallback settings of a running pool.
@@ -60,7 +61,10 @@
 // [ErrUnavailable], or, with [FallbackAll], picks among all members that
 // are neither draining nor offline; panic
 // mode also covers too few eligible members (Config.PanicThreshold) and
-// eligible members that all refuse a pick. OutlierConfig.MaxEjectionPercent
+// eligible members that all refuse a pick. [FallbackLowest] confines
+// all-down retries to the first usable priority. [Request.Refuse] excludes
+// individual IDs, and [Request.Reason] checks their current admission.
+// OutlierConfig.MaxEjectionPercent
 // keeps passive health checking from ejecting too much of a pool, and a
 // [Cohort] keeps a Degraded outcome from ejecting the last eligible member
 // of the pools that stand in for one another.

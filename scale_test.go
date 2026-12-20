@@ -253,7 +253,7 @@ func TestStateChangeKeepsOtherTiers(t *testing.T) {
 	defer p.Close()
 	var ts []Target[int]
 	for i := range 9 {
-		ts = append(ts, Target[int]{ID: strconv.Itoa(i), Priority: i % 3})
+		ts = append(ts, Target[int]{ID: strconv.Itoa(i), Priority: int64(i % 3)})
 	}
 	if err := p.Sync(ts); err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestStateChangeCostIsPerTier(t *testing.T) {
 				n = 20
 			}
 			for i := range n {
-				ts = append(ts, Target[int]{ID: strconv.Itoa(tr) + "/" + strconv.Itoa(i), Priority: tr})
+				ts = append(ts, Target[int]{ID: strconv.Itoa(tr) + "/" + strconv.Itoa(i), Priority: int64(tr)})
 			}
 		}
 		if err := p.Sync(ts); err != nil {

@@ -2,7 +2,6 @@ package upstream
 
 import (
 	"fmt"
-	"math/bits"
 	"math/rand/v2"
 	"sync/atomic"
 )
@@ -27,16 +26,16 @@ type Candidate struct {
 	// so equal IDs map keys to the same place in every process.
 	ID string
 
-	// Weight is the backend's relative capacity. Weights are clamped to [1, MaxWeight].
-	Weight int
+	// Weight is the backend's relative capacity. Zero means one.
+	Weight uint64
 }
 
-func (c *Candidate) weight() int64 {
-	return int64(min(max(c.Weight, 1), MaxWeight))
+func (c *Candidate) weight() uint64 {
+	return max(c.Weight, 1)
 }
 
 // A Balancer builds Pickers for sets of candidates. A Pool builds one
-// Picker per tier (Target.Priority) and calls Build for a tier when its
+// Picker per cost band within a priority tier and calls Build when its
 // candidates change: when members join, leave or change weight, go down or
 // come back, are ejected or restored, and at the steps of a slow start; a
 // tier whose candidates did not change keeps its Picker. Calls never overlap for one pool and never happen
@@ -188,103 +187,26 @@ type counterPicker struct {
 
 func newCounterPicker(n int) *counterPicker {
 	p := &counterPicker{n: u64(n)}
-	p.next.Store(rand.Uint64())
+	p.next.Store(rand.Uint64N(p.n))
 	return p
 }
 
-func (p *counterPicker) Pick(_ uint64, _ int) int { return index(p.next.Add(1) % p.n) }
-
-// WeightedRoundRobin returns a Balancer that implements smooth weighted
-// round-robin: over each cycle every candidate is picked in proportion to
-// its weight, and its picks are spread through the cycle instead of
-// bunched together. For weights 5, 1, 1 a cycle is "aabacaa".
-//
-// The cycle is precomputed, which makes Pick a single atomic add, when it is
-// short enough: the sum of the weights divided by their greatest common
-// divisor, times the number of candidates, at most 1<<22. Longer cycles,
-// which take extreme weight ratios, fall back to weighted random picks:
-// proportions then hold on average rather than exactly in every cycle, and
-// picks stay lock-free.
-func WeightedRoundRobin() Balancer { return weightedRoundRobin{} }
-
-type weightedRoundRobin struct{}
-
-func (weightedRoundRobin) String() string { return "weighted-round-robin" }
-
-// maxSmoothWork bounds the work, and the memory, spent precomputing a
-// smooth weighted round-robin cycle.
-const maxSmoothWork = 1 << 22
-
-func (weightedRoundRobin) Build(c []Candidate) Picker {
-	w := make([]int64, len(c))
-	g := int64(0)
-	for i := range c {
-		w[i] = c[i].weight()
-		g = gcd(g, w[i])
+// Wrap at the period itself. Wrapping a free-running counter at 2^64
+// would skip positions unless the period divides 2^64.
+func (p *counterPicker) Pick(_ uint64, _ int) int {
+	if p.n&(p.n-1) == 0 {
+		return index(p.next.Add(1) & (p.n - 1))
 	}
-	var cycle int64
-	for i := range w {
-		w[i] /= g
-		cycle += w[i]
-	}
-	if cycle == int64(len(c)) {
-		return newCounterPicker(len(c))
-	}
-	if cycle <= maxSmoothWork/int64(len(c)) {
-		s := newSmooth(w)
-		seq := make([]int32, cycle)
-		for i := range seq {
-			seq[i] = i32(s.next())
+	for {
+		i := p.next.Load()
+		next := i + 1
+		if next == p.n {
+			next = 0
 		}
-		p := &sequencePicker{seq: seq, n: uint64(cycle)}
-		p.next.Store(rand.Uint64())
-		return p
-	}
-	return newAliasPicker(c)
-}
-
-func gcd(a, b int64) int64 {
-	for b != 0 {
-		a, b = b, a%b
-	}
-	return a
-}
-
-type sequencePicker struct {
-	next atomic.Uint64
-	seq  []int32
-	n    uint64
-}
-
-func (p *sequencePicker) Pick(_ uint64, _ int) int { return int(p.seq[p.next.Add(1)%p.n]) }
-
-// smooth is the smooth weighted round-robin state machine: every step adds
-// each weight to its current value, picks the largest current value and
-// subtracts the total weight from it.
-type smooth struct {
-	weight  []int64
-	current []int64
-	total   int64
-}
-
-func newSmooth(w []int64) smooth {
-	s := smooth{weight: w, current: make([]int64, len(w))}
-	for _, x := range w {
-		s.total += x
-	}
-	return s
-}
-
-func (s *smooth) next() int {
-	best := 0
-	for i, w := range s.weight {
-		s.current[i] += w
-		if s.current[i] > s.current[best] {
-			best = i
+		if p.next.CompareAndSwap(i, next) {
+			return index(next)
 		}
 	}
-	s.current[best] -= s.total
-	return best
 }
 
 // Random returns a Balancer that picks candidates at random in proportion
@@ -311,65 +233,71 @@ type uniformPicker struct{ n int }
 
 func (p uniformPicker) Pick(_ uint64, _ int) int { return rand.IntN(p.n) }
 
-// aliasPicker implements Vose's alias method.
+// aliasPicker gives each column exactly total integer units of mass.
+// Its owner's share is prob, the alias receives the rest.
 type aliasPicker struct {
-	prob  []float64
-	alias []int32
+	prob    []wide
+	alias   []int
+	total   wide
+	area    uint64 // all columns together, or zero if wider than one word
+	weights []uint64
 }
 
 func newAliasPicker(c []Candidate) *aliasPicker {
 	n := len(c)
-	var total float64
-	for i := range c {
-		total += float64(c[i].weight())
+	p := &aliasPicker{prob: make([]wide, n), alias: make([]int, n), total: weightSum(c), weights: make([]uint64, n)}
+	if x := product(p.total.lo, u64(n)); p.total.hi == 0 && x.hi == 0 {
+		p.area = x.lo
 	}
-	p := &aliasPicker{prob: make([]float64, n), alias: make([]int32, n)}
-	scaled := make([]float64, n)
-	var small, large []int32
+	var small, large []int
 	for i := range c {
-		scaled[i] = float64(c[i].weight()) * float64(n) / total
-		if scaled[i] < 1 {
-			small = append(small, int32(i))
+		p.weights[i] = c[i].weight()
+		p.prob[i] = product(p.weights[i], u64(n))
+		if p.prob[i].less(p.total) {
+			small = append(small, i)
 		} else {
-			large = append(large, int32(i))
+			large = append(large, i)
 		}
 	}
-	for len(small) > 0 && len(large) > 0 {
+	for len(small) > 0 {
 		s, l := small[len(small)-1], large[len(large)-1]
 		small = small[:len(small)-1]
-		p.prob[s] = scaled[s]
 		p.alias[s] = l
-		scaled[l] -= 1 - scaled[s]
-		if scaled[l] < 1 {
+		p.prob[l] = p.prob[l].sub(p.total.sub(p.prob[s]))
+		if p.prob[l].less(p.total) {
 			large = large[:len(large)-1]
 			small = append(small, l)
 		}
-	}
-	for _, i := range large {
-		p.prob[i] = 1
-	}
-	for _, i := range small { // only left over by rounding
-		p.prob[i] = 1
 	}
 	return p
 }
 
 func (p *aliasPicker) Pick(_ uint64, _ int) int {
+	// One uniform draw supplies both a column and a position in it.
+	if p.area != 0 {
+		x := rand.Uint64N(p.area)
+		n := u64(len(p.prob))
+		i := index(x % n)
+		if x/n < p.prob[i].lo {
+			return i
+		}
+		return p.alias[i]
+	}
 	i := rand.IntN(len(p.prob))
-	if rand.Float64() < p.prob[i] {
+	if p.total.below().less(p.prob[i]) {
 		return i
 	}
-	return int(p.alias[i])
+	return p.alias[i]
 }
 
 // loadPicker holds what the load-aware pickers read.
 type loadPicker struct {
 	loads   []*atomic.Int64
-	weights []int64
+	weights []uint64
 }
 
 func newLoadPicker(c []Candidate) loadPicker {
-	p := loadPicker{loads: make([]*atomic.Int64, len(c)), weights: make([]int64, len(c))}
+	p := loadPicker{loads: make([]*atomic.Int64, len(c)), weights: make([]uint64, len(c))}
 	for i := range c {
 		p.loads[i] = c[i].InFlight
 		p.weights[i] = c[i].weight()
@@ -377,25 +305,22 @@ func newLoadPicker(c []Candidate) loadPicker {
 	return p
 }
 
-func (p *loadPicker) load(i int) int64 {
+func (p *loadPicker) load(i int) uint64 {
 	if l := p.loads[i]; l != nil {
-		return l.Load()
+		return uint64(max(l.Load(), 0))
 	}
 	return 0
 }
 
-// lighter reports whether candidate i carries less load per unit of weight
-// than candidate j. One is added to each load so that weights also decide
-// between idle candidates.
+// PowerOfTwo compares the projected loads after accepting this pick,
+// so that the heavier of two idle candidates wins.
 func (p *loadPicker) lighter(i, j int) bool {
-	hi, lo := bits.Mul64(uint64(max(p.load(i), 0))+1, uint64(max(p.weights[j], 0)))
-	hj, lj := bits.Mul64(uint64(max(p.load(j), 0))+1, uint64(max(p.weights[i], 0)))
-	return hi < hj || hi == hj && lo < lj
+	return product(p.load(i)+1, p.weights[j]).less(product(p.load(j)+1, p.weights[i]))
 }
 
 // PowerOfTwo returns a Balancer that samples two distinct candidates at
-// random and picks the one with fewer requests in flight relative to its
-// weight. It approaches least-connections balancing at constant cost and
+// random and picks the one with the lower projected load, the in-flight
+// count plus one divided by weight. It approaches least-connections balancing at constant cost and
 // avoids the herding that strict least-connections shows when many
 // clients see the same idle backend.
 func PowerOfTwo() Balancer { return powerOfTwo{} }
@@ -428,8 +353,7 @@ func (p *p2cPicker) Pick(_ uint64, _ int) int {
 
 // LeastConn returns a Balancer that picks the candidate with the fewest
 // requests in flight relative to its weight, breaking ties at random. Each
-// pick scans every candidate. A retry (attempt above 0) picks at random so
-// that a candidate that cannot take the request is not chosen again.
+// pick compares in-flight counts divided by weights, without rounding.
 func LeastConn() Balancer { return leastConn{} }
 
 type leastConn struct{}
@@ -442,20 +366,29 @@ func (leastConn) Build(c []Candidate) Picker {
 
 type leastConnPicker struct{ loadPicker }
 
-func (p *leastConnPicker) Pick(_ uint64, attempt int) int {
+func (p *leastConnPicker) Pick(_ uint64, _ int) int {
+	return p.best(nil)
+}
+
+func (p *leastConnPicker) best(eligible func(int) bool) int {
 	n := len(p.weights)
 	start := rand.IntN(n)
-	if attempt > 0 {
-		return start
-	}
-	best := start
-	for k := 1; k < n; k++ {
+	best := -1
+	var load uint64
+	for k := range n {
 		i := start + k
 		if i >= n {
 			i -= n
 		}
-		if p.lighter(i, best) {
-			best = i
+		if eligible != nil && !eligible(i) {
+			continue
+		}
+		x := p.load(i)
+		if best < 0 || product(x, p.weights[best]).less(product(load, p.weights[i])) {
+			best, load = i, x
+			if x == 0 {
+				break
+			}
 		}
 	}
 	return best

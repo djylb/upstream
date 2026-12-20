@@ -18,7 +18,7 @@ import (
 func tiers(ids []string, prio ...int) []Target[string] {
 	ts := targets(ids...)
 	for i := range ts {
-		ts[i].Priority = prio[i]
+		ts[i].Priority = int64(prio[i])
 	}
 	return ts
 }
@@ -380,7 +380,7 @@ func TestTierSlowStart(t *testing.T) {
 		if len(builds) != 1 || len(builds[0]) != 2 {
 			t.Fatalf("builds after b came back: %v", builds)
 		}
-		var wa, wb int
+		var wa, wb uint64
 		for _, c := range builds[0] {
 			switch c.ID {
 			case "a":

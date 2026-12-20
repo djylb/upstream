@@ -140,10 +140,10 @@ type Status struct {
 	ID string
 
 	// Weight is the backend's weight.
-	Weight int
+	Weight uint64
 
 	// Priority is the backend's tier: lower values are preferred.
-	Priority int
+	Priority int64
 
 	// MaxInFlight is the backend's cap on leases in flight; zero means
 	// none.
@@ -219,8 +219,8 @@ func healthFlags(h Health) uint32 {
 type Backend[T any] struct {
 	core     *core
 	id       string
-	weight   int
-	priority int
+	weight   uint64
+	priority int64
 	slot     int   // index among the members of its priority, -1 until placed; guarded by the pool's mutex
 	limit    int64 // MaxInFlight; 0 means none
 	cost     uint64
@@ -234,10 +234,10 @@ func (b *Backend[T]) ID() string { return b.id }
 func (b *Backend[T]) Value() T { return b.value }
 
 // Weight returns the backend's weight, which is at least 1.
-func (b *Backend[T]) Weight() int { return b.weight }
+func (b *Backend[T]) Weight() uint64 { return b.weight }
 
 // Priority returns the backend's tier: lower values are preferred.
-func (b *Backend[T]) Priority() int { return b.priority }
+func (b *Backend[T]) Priority() int64 { return b.priority }
 
 // Cost returns the backend's cost (Target.Cost): lower is preferred
 // within its tier.

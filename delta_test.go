@@ -87,7 +87,7 @@ func TestRendezvousUpdateMatchesBuild(t *testing.T) {
 		ws := func(xs []string) []Candidate {
 			c := make([]Candidate, len(xs))
 			for i, x := range xs {
-				c[i] = Candidate{ID: x, Weight: 1 + len(x)%3}
+				c[i] = Candidate{ID: x, Weight: u64(1 + len(x)%3)}
 			}
 			return c
 		}
@@ -129,7 +129,7 @@ func (b *contractBalancer) Update(_ Picker, c []Candidate, d *Delta) Picker {
 		ids := func(cs []Candidate) []string {
 			s := make([]string, len(cs))
 			for i, x := range cs {
-				s[i] = x.ID + "/" + strconv.Itoa(x.Weight)
+				s[i] = x.ID + "/" + strconv.FormatUint(x.Weight, 10)
 			}
 			return s
 		}
@@ -184,7 +184,7 @@ func TestPoolDeltas(t *testing.T) {
 				p.ReportCheck(b, []Health{HealthUnknown, HealthUp, HealthDown}[rng.IntN(3)], CheckResult{})
 			}
 		case 5:
-			_ = p.Put(Target[int]{ID: id, Weight: 1 + rng.IntN(3)})
+			_ = p.Put(Target[int]{ID: id, Weight: 1 + rng.Uint64N(3)})
 		case 6:
 			p.Remove(id)
 		case 7:

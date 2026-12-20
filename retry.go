@@ -86,17 +86,23 @@ func newRetryParams(c RetryConfig, clock timeshim.Clock, epoch time.Time) *retry
 // backend. Use Next directly for loops that Do cannot express. A Request
 // is for one goroutine. It does not allocate for up to four attempts.
 type Request[T any] struct {
-	p     *Pool[T]
-	set   map[string]struct{} // every tried backend, once more holds triedLinear
-	more  []string            // tried after the first four, until set takes over
-	tried [4]string
-	hash  uint64
+	p             *Pool[T]
+	tried, denied requestIDs
+	hash          uint64
+	priority      int64
+	pinned        bool
+}
+
+type requestIDs struct {
+	set   map[string]struct{}
+	more  []string
+	first [4]string
 	n     int
 }
 
 // triedLinear is the number of backends past the first four that a
 // Request looks up by scanning; beyond it, a map keeps lookups constant
-// so that a request that retries through n backends costs O(n), not O(n²).
+// independently of how many members the balancer visits.
 const triedLinear = 32
 
 // Request returns the picker for one request routed by key; an empty key
@@ -106,7 +112,7 @@ func (p *Pool[T]) Request(key string) Request[T] {
 }
 
 // Tried returns the number of leases Next has returned.
-func (r *Request[T]) Tried() int { return r.n }
+func (r *Request[T]) Tried() int { return r.tried.n }
 
 // Next leases the next backend. The first call fails like PickHash; a
 // retry fails with ErrRetryLimit after RetryConfig.Attempts leases, with
@@ -122,8 +128,8 @@ func (r *Request[T]) Next() (Lease[T], error) {
 	if rp.budget > 0 {
 		now = rp.clock.Now().Sub(rp.epoch)
 	}
-	if r.n > 0 {
-		if r.n >= rp.attempts {
+	if r.tried.n > 0 {
+		if r.tried.n >= rp.attempts {
 			return Lease[T]{}, ErrRetryLimit
 		}
 		// The retry is counted before the pick, atomically with the
@@ -145,18 +151,21 @@ func (r *Request[T]) Next() (Lease[T], error) {
 	}
 	v := p.view.Load()
 	tried := r
-	if r.n == 0 {
+	if r.tried.n == 0 && r.denied.n == 0 {
 		tried = nil
 	}
 	l, err := v.pick(r.hash, tried)
 	if err != nil {
 		return Lease[T]{}, err
 	}
-	if r.n == 0 && rp.budget > 0 {
+	if r.tried.n == 0 && rp.budget > 0 {
 		rp.counts.add(now, rp.window, 0)
 	}
 	reserved = reservation{}
-	r.add(l.b.id)
+	if v.lowest {
+		r.pinned, r.priority = true, l.b.priority
+	}
+	r.tried.add(l.b.id)
 	return l, nil
 }
 
@@ -224,18 +233,18 @@ func runAttempt[T, A any](l *Lease[T], arg A, fn func(A) (bool, error)) (bool, O
 	return retry, o, err
 }
 
-// add records c as tried.
-func (r *Request[T]) add(c string) {
+// add records a new ID.
+func (r *requestIDs) add(c string) {
 	switch {
 	case r.set != nil:
 		r.set[c] = struct{}{}
-	case r.n < len(r.tried):
-		r.tried[r.n] = c
+	case r.n < len(r.first):
+		r.first[r.n] = c
 	case len(r.more) < triedLinear:
 		r.more = append(r.more, c)
 	default:
 		r.set = make(map[string]struct{}, 2*r.n)
-		for _, x := range r.tried {
+		for _, x := range r.first {
 			r.set[x] = struct{}{}
 		}
 		for _, x := range r.more {
@@ -247,12 +256,12 @@ func (r *Request[T]) add(c string) {
 	r.n++
 }
 
-func (r *Request[T]) has(c string) bool {
+func (r *requestIDs) has(c string) bool {
 	if r.set != nil {
 		_, ok := r.set[c]
 		return ok
 	}
-	if slices.Contains(r.tried[:min(r.n, len(r.tried))], c) {
+	if slices.Contains(r.first[:min(r.n, len(r.first))], c) {
 		return true
 	}
 	return slices.Contains(r.more, c)
