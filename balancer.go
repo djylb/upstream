@@ -191,9 +191,10 @@ func newCounterPicker(n int) *counterPicker {
 	return p
 }
 
-// Wrap at the period itself. Wrapping a free-running counter at 2^64
-// would skip positions unless the period divides 2^64.
+// Pick returns the next position of the cycle.
 func (p *counterPicker) Pick(_ uint64, _ int) int {
+	// Wrap at the period itself. Wrapping a free-running counter at 2^64
+	// would skip positions unless the period divides 2^64.
 	if p.n&(p.n-1) == 0 {
 		return index(p.next.Add(1) & (p.n - 1))
 	}

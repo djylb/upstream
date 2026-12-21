@@ -169,12 +169,18 @@ func TestRestrictedSmooth(t *testing.T) {
 
 func TestLeastConnRetryAndFallback(t *testing.T) {
 	p := newTestPool(t, Config{Balancer: LeastConn(), Fallback: FallbackAll, Retry: RetryConfig{Attempts: 4}}, "idle", "one", "two")
+	var held []Lease[string]
+	defer func() {
+		for _, l := range held {
+			l.Release(Success)
+		}
+	}()
 	for _, id := range []string{"one", "two", "two"} {
 		l, err := p.Acquire(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer l.Release(Success)
+		held = append(held, l)
 	}
 	for _, down := range []bool{false, true} {
 		if down {
@@ -187,8 +193,11 @@ func TestLeastConnRetryAndFallback(t *testing.T) {
 			r := p.Request("key")
 			for _, id := range []string{"idle", "one", "two"} {
 				l, err := r.Next()
-				if err != nil || l.Backend().ID() != id {
-					t.Fatalf("want %s, got %v (%v)", id, l.Backend(), err)
+				if err != nil {
+					t.Fatalf("want %s: %v", id, err)
+				}
+				if l.Backend().ID() != id {
+					t.Fatalf("want %s, got %v", id, l.Backend())
 				}
 				l.Release(Neutral)
 			}

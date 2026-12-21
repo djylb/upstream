@@ -102,14 +102,15 @@ func newSmoothPicker(weights []uint64, total wide) *smoothPicker {
 	return p
 }
 
-// Credits are biased by the total S. The winning credit before charging
-// is positive, hence the biased minimum stays nonnegative. For the top
-// k unbiased credits their mean never exceeds S*(H_n-H_k), where H is
-// the harmonic sum: if the winner remains in the top k their sum cannot
-// grow. Otherwise their mean is bounded by the previous top k+1 mean
-// plus S/(k+1). With n Candidates fitting in a slice (n < 2^58),
-// even (2+H_n)*S fits in 128 bits.
+// Pick returns the next group member by smooth weighted selection.
 func (p *smoothPicker) Pick(_ uint64, _ int) int {
+	// Credits are biased by the total S. The winning credit before charging
+	// is positive, hence the biased minimum stays nonnegative. For the top
+	// k unbiased credits their mean never exceeds S*(H_n-H_k), where H is
+	// the harmonic sum: if the winner remains in the top k their sum cannot
+	// grow. Otherwise their mean is bounded by the previous top k+1 mean
+	// plus S/(k+1). With n Candidates fitting in a slice (n < 2^58),
+	// even (2+H_n)*S fits in 128 bits.
 	p.mu.Lock()
 	best := &p.groups[0]
 	for i := range p.groups {

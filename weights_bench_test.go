@@ -37,12 +37,18 @@ func BenchmarkWeights(b *testing.B) {
 					b.Fatal(err)
 				}
 				if name == "loaded" {
+					var held []Lease[int]
+					defer func() {
+						for _, l := range held {
+							l.Release(Neutral)
+						}
+					}()
 					for i := range ts {
 						l, err := p.Acquire(ts[i].ID)
 						if err != nil {
 							b.Fatal(err)
 						}
-						defer l.Release(Neutral)
+						held = append(held, l)
 					}
 				}
 				pick := func() {

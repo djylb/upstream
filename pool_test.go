@@ -291,7 +291,9 @@ func TestPoolHealthAndFallback(t *testing.T) {
 		}
 		p.ReportCheck(b, HealthDown, CheckResult{})
 		lease, err := p.Pick()
-		lease.Release(Neutral)
+		if err == nil {
+			lease.Release(Neutral)
+		}
 		switch fb {
 		case FallbackNone:
 			if !errors.Is(err, ErrUnavailable) {
