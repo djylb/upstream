@@ -103,11 +103,11 @@ const (
 	FallbackNone Fallback = iota
 
 	// FallbackAll enters panic mode: Pick chooses among all members that
-	// are not draining, ignoring active and passive health. A health signal
+	// are neither draining nor offline, ignoring active and passive health. A health signal
 	// that marks every backend down is more often wrong than right, and
 	// degraded service beats none. The pool panics when no member is
 	// eligible, when fewer than Config.PanicThreshold percent of the
-	// members that are not draining are eligible, and, for a single pick,
+	// members that are neither draining nor offline are eligible, and, for a single pick,
 	// when every eligible member refuses it, as half-open members out of
 	// trial slots do. Leases picked in panic mode still report outcomes.
 	FallbackAll
@@ -181,8 +181,8 @@ type Config struct {
 	SlowStart time.Duration
 
 	// PanicThreshold, from 1 to 100, makes a pool with FallbackAll panic
-	// while fewer than this percentage of its members that are not
-	// draining are eligible, instead of only when none is: a few survivors
+	// while fewer than this percentage of its members that are neither
+	// draining nor offline are eligible, instead of only when none is: a few survivors
 	// would otherwise take the whole load and fail in turn. Zero panics
 	// only when no member is eligible.
 	PanicThreshold int
@@ -234,8 +234,9 @@ const rampScale = 16
 // to membership and health build a new immutable routing view and publish
 // it atomically, so picks in progress are never disturbed.
 //
-// A backend is eligible for picks when it is not draining, not reported
-// down by active checks and not ejected by passive checks; a half-open
+// A backend is eligible for picks when it is not draining, not marked
+// offline, not reported down by active checks and not ejected by passive
+// checks; a half-open
 // backend is eligible for its trial requests. When too few backends are
 // eligible, Config.Fallback decides.
 //
@@ -1556,8 +1557,9 @@ func (p *Pool[T]) armRamp(d time.Duration) {
 func (p *Pool[T]) Pick() (Lease[T], error) { return p.view.Load().pick(rand.Uint64(), nil) }
 
 // PickKey leases a backend chosen for key, such as a client address or a
-// session ID. With ConsistentHash the same key keeps mapping to the same
-// backend while it is eligible; other balancers ignore the key. An empty
+// session ID. With ConsistentHash and Rendezvous the same key keeps mapping to
+// the same backend while it is eligible; the other built-in balancers ignore the
+// key. An empty
 // key carries no affinity: PickKey("") is Pick.
 func (p *Pool[T]) PickKey(key string) (Lease[T], error) {
 	return p.view.Load().pick(keyHash(key), nil)

@@ -186,7 +186,7 @@ func (p *Pool[T]) flush() {
 }
 
 // A BalancerPanicError is the Err of an EventBalancerPanic: what a
-// Balancer's Build or Rebuild panicked with, and where.
+// Balancer's Build or an Updater's Update panicked with, and where.
 type BalancerPanicError struct {
 	// Value is the value passed to panic.
 	Value any

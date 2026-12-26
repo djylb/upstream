@@ -82,6 +82,19 @@ func ExampleParseStatusRange() {
 	// Output: 200-299 true false
 }
 
+func newClient(pool *upstream.Pool[string], cache *uphttp.TransportCache[string]) *http.Client {
+	return &http.Client{Transport: &uphttp.RoundTripper[string]{
+		Pool:      pool,
+		Transport: func(b *upstream.Backend[string]) http.RoundTripper { return cache.Get(b.ID()) },
+		Key: func(r *http.Request) string { // with ConsistentHash: one session, one backend
+			if c, err := r.Cookie("session"); err == nil {
+				return c.Value
+			}
+			return ""
+		},
+	}}
+}
+
 func ExampleRoundTripper() {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("hello from " + r.Host))
@@ -104,16 +117,7 @@ func ExampleRoundTripper() {
 	}, uphttp.TransportCacheConfig{IdleTTL: 10 * time.Minute})
 	defer cache.CloseIdleConnections()
 
-	client := &http.Client{Transport: &uphttp.RoundTripper[string]{
-		Pool:      pool,
-		Transport: func(b *upstream.Backend[string]) http.RoundTripper { return cache.Get(b.ID()) },
-		Key: func(r *http.Request) string { // sticky sessions
-			if c, err := r.Cookie("session"); err == nil {
-				return c.Value
-			}
-			return ""
-		},
-	}}
+	client := newClient(pool, cache)
 	resp, err := client.Get("http://shop.internal/")
 	if err != nil {
 		fmt.Println(err)
